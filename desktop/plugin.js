@@ -732,7 +732,11 @@ function createBoard(canvas, lesson, audioUrls) {
   let A = null
   const buffers = {}
   let raf = 0
-  let state = { playing: false, t: 0, startAt: 0, step: -1, voiceSrc: null, onEnd: null, pen: null, lastPen: null }
+  let state = { playing: false, t: 0, pausedAt: 0, startAt: 0, step: -1, voiceSrc: null, onEnd: null, pen: null, lastPen: null }
+
+  const stopVoice = () => {
+    if (state.voiceSrc) { try { state.voiceSrc.stop() } catch {} ; state.voiceSrc = null }
+  }
 
   const resetInk = () => {
     cg.clearRect(0, 0, W, H)
@@ -934,7 +938,7 @@ function createBoard(canvas, lesson, audioUrls) {
     }
   }
 
-  function frame() {
+  function frame(onlyOnce) {
     const now = performance.now() / 1000
     const t = now - state.startAt
     let i = tl.steps.findIndex(st => t < st.t1)
@@ -980,9 +984,12 @@ function createBoard(canvas, lesson, audioUrls) {
     }
     state.pen = pen
     compose(pen, eraser, st ? captionAt(st, t - st.t0) : '')
+    // rAF calls this with a timestamp, so only an explicit `true` skips the loop
+    if (onlyOnce === true) return
     if (t < tl.total) raf = requestAnimationFrame(frame)
     else {
       state.playing = false
+      state.pausedAt = tl.total
       if (A) A.scratch.gain.setTargetAtTime(0, A.ac.currentTime, 0.02)
       compose(null, null, '')
       if (state.onEnd) state.onEnd()
@@ -1000,9 +1007,40 @@ function createBoard(canvas, lesson, audioUrls) {
       resetInk()
       seed = 11
       for (const st of tl.steps) st.wiped = false
-      state = { ...state, playing: true, step: -1, startAt: performance.now() / 1000 - offset, onEnd, pen: null, lastPen: null }
+      offset = clamp(offset, 0, tl.total)
+      state = { ...state, playing: true, step: -1, pausedAt: offset, startAt: performance.now() / 1000 - offset, onEnd, pen: null, lastPen: null, voiceSrc: null }
       raf = requestAnimationFrame(frame)
       return A.ac.state
+    },
+    // where playback stands right now (seconds into the lesson)
+    time() {
+      return state.playing
+        ? clamp(performance.now() / 1000 - state.startAt, 0, tl.total)
+        : clamp(state.pausedAt || 0, 0, tl.total)
+    },
+    // hold the lesson where it is: drawing stops, the voice and chalk scratch go quiet
+    pause() {
+      if (!state.playing) return clamp(state.pausedAt || 0, 0, tl.total)
+      cancelAnimationFrame(raf)
+      state.pausedAt = clamp(performance.now() / 1000 - state.startAt, 0, tl.total)
+      state.playing = false
+      stopVoice()
+      if (A) A.scratch.gain.setTargetAtTime(0, A.ac.currentTime, 0.02)
+      return state.pausedAt
+    },
+    // redraw the board as it stood at time t, silently, holding there (timeline scrub while paused)
+    stillAt(t) {
+      cancelAnimationFrame(raf)
+      stopVoice()
+      const at = clamp(t, 0, tl.total)
+      resetInk()
+      seed = 11
+      for (const st of tl.steps) st.wiped = false
+      state = { ...state, playing: false, step: -1, pausedAt: at, startAt: performance.now() / 1000 - at, pen: null, lastPen: null, voiceSrc: null }
+      const keep = A
+      A = null // the one-off pass draws without starting any voice
+      try { frame(true) } finally { A = keep }
+      if (A) A.scratch.gain.setTargetAtTime(0, A.ac.currentTime, 0.02)
     },
     // the finished board, without animation (history view and poster)
     still() {
@@ -1062,9 +1100,13 @@ async function blobToChunks(blob, id) {
 function ChalkBoard({ id, fallback }) {
   const ref = useRef(null)
   const board = useRef(null)
-  const [phase, setPhase] = useState('loading') // loading | ready | playing | done | recording | error
+  const [phase, setPhase] = useState('loading') // loading | ready | playing | paused | done | recording | error
   const [msg, setMsg] = useState('')
   const [title, setTitle] = useState('')
+  const [total, setTotal] = useState(0)
+  const [at, setAt] = useState(0)
+  const [hovering, setHovering] = useState(false)
+  const seekTimer = useRef(0)
 
   useEffect(() => {
     let dead = false
@@ -1075,17 +1117,20 @@ function ChalkBoard({ id, fallback }) {
         const run = () => {
           board.current = createBoard(ref.current, res.lesson, res.audio)
           const b = board.current
+          setTotal(b.total)
           const fresh = !started.has(id) && Date.now() - Date.parse(res.lesson.created || 0) < 5 * 60_000
           if (fresh) started.set(id, performance.now() / 1000)
           const since = started.has(id) ? performance.now() / 1000 - started.get(id) : Infinity
           if (since < b.total) {
             // first showing, or the card remounted mid-lesson: carry on from where it is
             setPhase('playing')
-            b.play(() => setPhase('done'), since).then(st => {
+            setAt(since)
+            b.play(() => { setPhase('done'); setAt(b.total) }, since).then(st => {
               if (st === 'suspended') setPhase('ready')
             })
           } else {
             board.current.still()
+            setAt(b.total)
             setPhase('done')
           }
         }
@@ -1104,10 +1149,54 @@ function ChalkBoard({ id, fallback }) {
     }
   }, [id])
 
-  const play = () => {
-    if (!board.current) return
+  // keep the timeline in step with the playback clock
+  useEffect(() => {
+    if (phase !== 'playing') return
+    const timer = setInterval(() => {
+      const b = board.current
+      if (b) setAt(b.time())
+    }, 150)
+    return () => clearInterval(timer)
+  }, [phase])
+
+  const playFrom = offset => {
+    const b = board.current
+    if (!b) return
+    setAt(offset)
     setPhase('playing')
-    board.current.play(() => setPhase('done'))
+    b.play(() => { setPhase('done'); setAt(b.total) }, offset).then(st => {
+      if (st === 'suspended') setPhase('ready')
+    })
+  }
+  const pause = () => {
+    const b = board.current
+    if (!b) return
+    setAt(b.pause())
+    setPhase('paused')
+  }
+  const toggle = () => {
+    if (phase === 'playing') return pause()
+    if (phase === 'paused') return playFrom(at)
+    playFrom(0)
+  }
+  // seeking: while playing it jumps and keeps playing; paused or done it redraws that moment and holds
+  const scrub = v => {
+    setAt(v)
+    clearTimeout(seekTimer.current)
+    const wasPlaying = phase === 'playing'
+    seekTimer.current = setTimeout(() => {
+      const b = board.current
+      if (!b) return
+      if (wasPlaying) {
+        setPhase('playing')
+        b.play(() => { setPhase('done'); setAt(b.total) }, v).then(st => {
+          if (st === 'suspended') setPhase('ready')
+        })
+      } else {
+        b.stillAt(v)
+        setPhase(v >= b.total - 0.05 ? 'done' : 'paused')
+      }
+    }, 140)
   }
   const record = async () => {
     const b = board.current
@@ -1143,20 +1232,49 @@ function ChalkBoard({ id, fallback }) {
       className: 'rounded-md border border-(--ui-stroke-tertiary) px-2.5 py-1 text-xs text-(--ui-text-secondary) hover:bg-(--ui-fill-tertiary) disabled:opacity-40'
     }, label)
 
-  return h('div', { className: 'my-2 flex flex-col gap-2', style: { width: '100%', maxWidth: 'min(820px, calc((100vh - 240px) * 1.7))' } },
+  const fmtTime = s => {
+    const n = Math.max(0, Math.round(s || 0))
+    return `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`
+  }
+  // the timeline stays out of the way: it only fades in on hover, when paused, or once the lesson has
+  // finished playing, so the resting card is just the board and the three buttons
+  const showTimeline = hovering || phase === 'done' || phase === 'paused' || phase === 'recording'
+  const busy = phase === 'loading' || phase === 'recording'
+  const clock = Math.max(0, Math.min(at, total))
+
+  return h('div', {
+      className: 'my-2 flex flex-col gap-2',
+      style: { width: '100%', maxWidth: 'min(820px, calc((100vh - 240px) * 1.7))' },
+      onMouseEnter: () => setHovering(true),
+      onMouseLeave: () => setHovering(false),
+    },
     h('div', { className: 'relative overflow-hidden rounded-xl shadow-lg', style: { aspectRatio: '16 / 9', background: '#1d3028' } },
       h('canvas', { ref, width: W, height: H, style: { width: '100%', height: '100%', display: 'block' } }),
       phase === 'ready'
         ? h('button', {
-            onClick: play,
+            onClick: toggle,
             className: 'absolute inset-0 flex items-center justify-center bg-black/30 text-lg font-medium text-white'
           }, '▶  Play lesson')
         : null),
+    h('div', {
+        className: 'flex items-center gap-2',
+        style: { opacity: showTimeline ? 1 : 0, transition: 'opacity 180ms ease', pointerEvents: showTimeline ? 'auto' : 'none' },
+        'aria-hidden': !showTimeline,
+      },
+      h('span', { className: 'w-8 shrink-0 text-right text-[11px] tabular-nums text-(--ui-text-quaternary)' }, fmtTime(clock)),
+      h('input', {
+        type: 'range', min: 0, max: Math.max(0.1, total), step: 0.05, value: clock,
+        'aria-label': 'Lesson timeline', disabled: busy,
+        className: 'h-1 min-w-0 flex-1 cursor-pointer accent-(--ui-accent) disabled:opacity-40',
+        onChange: e => scrub(Number(e.target.value)),
+      }),
+      h('span', { className: 'w-8 shrink-0 text-[11px] tabular-nums text-(--ui-text-quaternary)' }, fmtTime(total))),
     h('div', { className: 'flex items-center gap-2' },
       h('span', { className: 'mr-auto truncate text-xs text-(--ui-text-tertiary)' }, title ? 'Chalk · ' + title : 'Chalk'),
       msg ? h('span', { className: 'truncate text-xs text-(--ui-text-quaternary)' }, msg) : null,
-      btn(phase === 'playing' ? 'Playing…' : '↺ Replay', play, phase === 'playing' || phase === 'recording' || phase === 'loading'),
-      btn('Save video', record, phase === 'playing' || phase === 'recording' || phase === 'loading')))
+      btn(phase === 'playing' ? '⏸ Pause' : phase === 'paused' ? '▶ Resume' : '▶ Play', toggle, busy),
+      btn('↺ Replay', () => playFrom(0), busy),
+      btn('Save video', record, phase === 'playing' || busy)))
 }
 
 function ChalkMedia(props) {
