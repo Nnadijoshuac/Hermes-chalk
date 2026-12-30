@@ -8,6 +8,7 @@ narration plays. That split is on purpose: models are bad at coordinates and goo
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
@@ -282,16 +283,22 @@ def _speak(text: str, out: Path, voice: str | None) -> Path | None:
     args = {"text": text, "output_path": str(out)}
     if voice:
         args["voice_id"] = voice
-    try:
-        res = json.loads(DISPATCH("text_to_speech", args))
-    except Exception:
-        logger.debug("chalk: tts failed", exc_info=True)
-        return None
-    if not isinstance(res, dict) or not res.get("success"):
-        logger.info("chalk: tts unavailable: %s", res.get("error") if isinstance(res, dict) else res)
-        return None
-    p = Path(res.get("file_path") or out)
-    return p if p.exists() else None
+    # Providers cap concurrent requests (ElevenLabs free/creator: 3), so a 429 from one
+    # step is transient: retry with a short back-off instead of silently dropping narration.
+    res = None
+    for attempt in range(3):
+        try:
+            res = json.loads(DISPATCH("text_to_speech", args))
+        except Exception:
+            logger.debug("chalk: tts failed", exc_info=True)
+            res = None
+        if isinstance(res, dict) and res.get("success"):
+            p = Path(res.get("file_path") or out)
+            return p if p.exists() else None
+        if attempt < 2:
+            time.sleep(1.0 + attempt * 1.5)
+    logger.info("chalk: tts unavailable: %s", res.get("error") if isinstance(res, dict) else res)
+    return None
 
 
 def voice_lesson(lesson: dict, folder: Path, voice: str | None = None, enabled: bool = True) -> None:
@@ -299,10 +306,13 @@ def voice_lesson(lesson: dict, folder: Path, voice: str | None = None, enabled: 
     reading-speed duration so the board still paces itself."""
     jobs = {}
     if enabled:
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=2) as pool:
             for i, step in enumerate(lesson["steps"]):
                 if step["say"]:
-                    jobs[i] = pool.submit(_speak, step["say"], folder / f"step{i:02d}.mp3", voice)
+                    # Copy the caller's context so Hermes' per-turn secret scope (a ContextVar)
+                    # is visible to text_to_speech inside the worker thread (multiplexed gateway).
+                    ctx = contextvars.copy_context()
+                    jobs[i] = pool.submit(ctx.run, _speak, step["say"], folder / f"step{i:02d}.mp3", voice)
             done = {i: f.result() for i, f in jobs.items()}
     else:
         done = {}
